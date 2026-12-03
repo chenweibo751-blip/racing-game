@@ -1,0 +1,27 @@
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #0d1117;
+  overflow: hidden;
+}
+body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100vh;
+  font-family: monospace;
+}
+#game {
+  width: min(1280px, 100vw);
+  height: min(800px, calc(100vh - 28px));
+  display: block;
+  background: #2c6b34;
+  cursor: pointer;
+}
+.help {
+  margin: 4px 0 0;
+  color: #57606f;
+  font-size: 12px;
+  letter-spacing: 0.5px;
+}
