@@ -11,8 +11,8 @@ export const SETUPS = {
   ],
   tyres: [
     { id: 'SOFT', name: 'SOFT TYRES', desc: 'Grip 107% · wears in ~2 laps', compound: 'SOFT' },
-    { id: 'MEDIUM', name: 'MEDIUM TYRES', desc: 'Grip 100% · lasts ~3 laps', compound: 'MEDIUM' },
-    { id: 'HARD', name: 'HARD TYRES', desc: 'Grip 94% · lasts the race', compound: 'HARD' },
+    { id: 'MEDIUM', name: 'MEDIUM TYRES', desc: 'Grip 100% · lasts ~2 laps', compound: 'MEDIUM' },
+    { id: 'HARD', name: 'HARD TYRES', desc: 'Grip 90% · lasts the race', compound: 'HARD' },
   ],
   fuel: [
     { id: 'light', name: 'LIGHT — 30L', desc: 'Fast start · MUST pit for fuel', litres: 30 },
@@ -27,7 +27,9 @@ export const SYSTEMS = [
   { name: 'FUEL LOAD', desc: 'Light is fast, heavy finishes' },
   { name: 'NITRO', desc: '3 bursts — now or last lap?' },
   { name: 'PIT WALL', desc: 'Live gaps, laps, brake points' },
-  { name: 'RIVALS', desc: '5 AI drivers, own pit plans' },
+  { name: 'RIVALS', desc: '5 AI drivers, own pace + pit plans' },
+  { name: 'SLIPSTREAM', desc: 'Draft the car ahead: +8 top speed' },
+  { name: 'BRAKING', desc: 'Every corner rated: brake early' },
 ];
 
 export function defaultSetup() {

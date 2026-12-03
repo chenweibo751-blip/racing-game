@@ -59,14 +59,42 @@ export function gapTo(carAhead, carBehind) {
   return { gapSeconds: seconds, label: seconds < 0.05 ? '—' : `+${seconds.toFixed(1)}s` };
 }
 
-/** Record a lap crossing for a car; returns the lap time in seconds. */
+/**
+ * Gap of one car to the leader, timed at the LEADER's speed. Every gap on
+ * screen (tower, HUD ahead/behind, results) is derived from leader-gaps,
+ * so the tower and the HUD can never disagree: GAP AHEAD is exactly the
+ * tower gap of the player minus the tower gap of the car ahead.
+ */
+export function gapToLeader(leader, car) {
+  const diff = carProgress(leader) - carProgress(car);
+  const speed = Math.max(20, leader.speed || 40);
+  const seconds = Math.max(0, diff / speed);
+  return { gapSeconds: seconds, label: seconds < 0.05 ? '—' : `+${seconds.toFixed(1)}s` };
+}
+
+/** Gap between two cars, as the difference of their leader-gaps. */
+export function gapBetween(leader, carAhead, carBehind) {
+  const seconds = Math.max(
+    0,
+    gapToLeader(leader, carBehind).gapSeconds - gapToLeader(leader, carAhead).gapSeconds,
+  );
+  return { gapSeconds: seconds, label: seconds < 0.05 ? '—' : `+${seconds.toFixed(1)}s` };
+}
+
+/** Record a lap crossing for a car; returns the lap time in seconds, or
+ * null when the crossing only completes the grid stub (lap 1 starts on
+ * the grid 350 units before the line, so that "lap" is 4 seconds long
+ * and must never count as a timed lap — it used to fake the best lap). */
 export function crossLine(race, car, now) {
   const lapTime = now - race.lapStartTime;
+  const completedFullLap = car.lap > 1;
   car.lap += 1;
   if (car.isPlayer) {
-    race.lapTimes.push(lapTime);
-    race.lastLap = lapTime;
-    if (!race.bestLap || lapTime < race.bestLap) race.bestLap = lapTime;
+    if (completedFullLap) {
+      race.lapTimes.push(lapTime);
+      race.lastLap = lapTime;
+      if (!race.bestLap || lapTime < race.bestLap) race.bestLap = lapTime;
+    }
     race.lapStartTime = now;
     race.currentLap = car.lap;
     if (car.lap === 2 && race.rainStartTime === null) {
@@ -80,7 +108,7 @@ export function crossLine(race, car, now) {
       race.playerFinishTime = now;
     }
   }
-  return lapTime;
+  return completedFullLap ? lapTime : null;
 }
 
 /** Format seconds as M:SS.mmm. */

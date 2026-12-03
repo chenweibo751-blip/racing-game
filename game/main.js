@@ -2,17 +2,21 @@
 // The game: 3 laps of the Meridian Ring, 6 cars, rain on lap 2, and a pit
 // call you have to make: fuel is weight, tyres wear, nitro is finite.
 
-import { buildCentreline, buildBrakeZones, pointAt, headingAt, nearestSample, PIT, TRACK_WIDTH, CONTROL_POINTS } from './track/circuit.js';
+import { buildCentreline, buildBrakeZones, pointAt, nearestSample, PIT, TRACK_WIDTH, CONTROL_POINTS, SECTOR_NAMES } from './track/circuit.js';
 import { weatherAt, gripAt, offTrackGrip, GRIP } from './track/grip.js';
-import { makeCarState, stepCar, speedKmh } from './car/physics.js';
-import { makeTyres, wearStep, tyreGrip, tyreAdvice, freshTyres } from './car/tyres.js';
-import { makeFuel, fuelStep, fuelWeightKg, fuelPercent, fuelAdvice, refuel, FUEL } from './car/fuel.js';
-import { makeNitro, fireNitro, nitroStep, nitroAdvice, NITRO } from './car/nitro.js';
+import { makeCarState, stepCar, speedKmh, gearFor } from './car/physics.js';
+import { makeTyres, wearStep, tyreGrip, tyreLife, freshTyres } from './car/tyres.js';
+import { makeFuel, fuelStep, fuelWeightKg, refuel, FUEL } from './car/fuel.js';
+import { makeNitro, fireNitro, nitroStep, NITRO } from './car/nitro.js';
 import { RIVALS, makeRival, driveRival } from './race/rivals.js';
-import { makeRaceState, computePositions, gapTo, crossLine, formatLapTime, raceMessage, TOTAL_LAPS } from './race/pitwall.js';
+import { makeRaceState, computePositions, carProgress, gapToLeader, crossLine, formatLapTime, raceMessage, TOTAL_LAPS } from './race/pitwall.js';
+import { rateCorner, makeCornerTally, recordCorner } from './race/corner.js';
 import { defaultSetup, setupSummary, SETUPS } from './race/garage.js';
-import { drawWorld, drawSpeedLines } from './render/trackview.js';
-import { drawHud, drawCountdown } from './ui/hud.js';
+import { drawWorld, drawSpeedLines, screenPos } from './render/trackview.js';
+import { loadCarSprites } from './render/sprites.js';
+import { drawCockpit } from './render/cockpit.js';
+import { buildEnvironment } from './render/environment.js';
+import { drawHud, drawCountdown, drawGridLineup } from './ui/hud.js';
 import { drawGarage, drawResults } from './ui/screens.js';
 import { makeSynth, ensureAudio, updateAudio, beep } from './audio/synth.js';
 
@@ -26,6 +30,43 @@ const ctx = canvas.getContext('2d');
 const params = new URLSearchParams(location.search);
 const SHOT = params.get('shot'); // garage | grid | race | finish (screenshot mode)
 
+// Cameras (ROUND 5): overview = the whole circuit on one screen,
+// chase = P3 behind the player's car, cockpit = P1 first person.
+// C cycles them during a race; ?cam= picks one for a screenshot.
+const CAM_ORDER = ['overview', 'chase', 'cockpit'];
+let camMode = CAM_ORDER.includes(params.get('cam')) ? params.get('cam') : 'overview';
+
+/** Photorealistic textures: { cars: [6 images], grassPattern,
+ *  asphaltPattern }. Null entries fall back to flat colours / vector
+ *  cars, so the game never blocks on an asset. */
+let assets = null;
+
+async function loadAssets() {
+  const loadImage = (src) =>
+    new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = () => reject(new Error(`${src} failed to load`));
+      im.src = src;
+    });
+  const cars = await loadCarSprites();
+  const grass = await loadImage('assets/grass-tile.png');
+  const asphalt = await loadImage('assets/asphalt-tile.png');
+  // Pattern tiles: scale the 512px source down to cover 384 world units,
+  // so the grain reads at track scale without the motif repeating huge.
+  const mkTile = (img, cover) => {
+    const c = document.createElement('canvas');
+    c.width = c.height = cover;
+    c.getContext('2d').drawImage(img, 0, 0, cover, cover);
+    return c;
+  };
+  return {
+    cars,
+    grassPattern: ctx.createPattern(mkTile(grass, 384), 'repeat'),
+    asphaltPattern: ctx.createPattern(mkTile(asphalt, 384), 'repeat'),
+  };
+}
+
 const centreline = buildCentreline(CONTROL_POINTS);
 const brakeZones = buildBrakeZones(centreline);
 const race = makeRaceState(centreline.length);
@@ -38,6 +79,7 @@ let particles = [];
 let camX = 1600;
 let camY = 330;
 let scale = 0.62;
+let overviewCam = null; // full-track overview, computed once (see frameOverview)
 let garageButtons = [];
 let hover = null;
 let keys = {};
@@ -48,12 +90,16 @@ let countdownStep = -1;
 const PLAYER_DEF = {
   name: 'YOU', number: 1, colour: '#ffd32a', helmet: '#e84118',
   skill: 1.0, aggression: 0.85, pitLap: 0, isPlayer: true,
+  pace: { top: 132, grip: 1.0, accel: 1.0, wear: 1.0 },
 };
 
 function makeRacer(def, row, side) {
-  const s = (centreline.length - 70 - row * 58) % centreline.length;
+  // A real starting grid: two columns, 130 units between rows (the cars
+  // are 96 long) and 110 across (64 wide) — no car or number plate can
+  // overlap the car next to it.
+  const s = (centreline.length - 90 - row * 130) % centreline.length;
   const p = pointAt(centreline, s);
-  const lat = side * 30;
+  const lat = side * 55;
   const phys = makeCarState(p.x + p.nx * lat, p.y + p.ny * lat, p.heading);
   const fuelLitres = def.isPlayer
     ? setupSummary(setup).fuel.litres
@@ -100,6 +146,12 @@ function resetRace() {
   race.messages = [];
   race.playerFinished = false;
   race.playerFinishTime = null;
+  race.cornerTally = makeCornerTally();
+  race.lastCorner = null;
+  race.cornerToastAt = -10;
+  race.ratedCorners = new Set();
+  race.floaters = [];
+  race.autoPit = false;
   particles = [];
   countdownStep = -1;
   raceMessage(race, `Setup: ${summary.aero.name} · ${summary.tyre.name} tyres · ${summary.fuel.name} fuel`);
@@ -131,42 +183,62 @@ function startShotMode() {
   if (SHOT === 'race' || SHOT === 'finish') {
     resetRace();
     race.phase = 'racing';
-    race.time = SHOT === 'race' ? 96 : 218;
-    race.currentLap = SHOT === 'race' ? 2 : 3;
-    race.lapStartTime = race.time - (SHOT === 'race' ? 41 : 79);
-    race.rainStartTime = race.time - 14;
-    race.bestLap = SHOT === 'race' ? 82.441 : 81.234;
-    race.lastLap = SHOT === 'race' ? 83.102 : 82.08;
-    const L = centreline.length;
     if (SHOT === 'race') {
-      placeCarAt(player, L * 0.55, 2, 88);
-      placeCarAt(cars[0], L * 0.55 + 130, 2, 92);
-      placeCarAt(cars[1], L * 0.55 - 90, 2, 86);
-      placeCarAt(cars[2], L * 0.55 + 320, 2, 90);
-      placeCarAt(cars[3], L * 0.55 - 260, 2, 84);
-      placeCarAt(cars[4], L * 0.55 + 520, 2, 93);
+      // Mid-race snapshot: the staged clock and lap times are part of
+      // this shot's setup, and the rivals are already on their plans.
+      race.time = 96;
+      race.currentLap = 2;
+      race.lapStartTime = race.time - 41;
+      race.rainStartTime = race.time - 14;
+      race.bestLap = 82.441;
+      race.lastLap = 83.102;
+      // Start straight: fast, so the cover shows speed lines; the pack
+      // is a train down the straight — gaps of ~0.9s, the whole field
+      // inside ~4.5s — spread across the track width and along it, so
+      // the cars read instead of piling up. (Round 3's 60-unit gaps put
+      // the cars on top of each other and their tags in one pile.)
+      // Order by pace: KAI leads.
+      const spots = [
+        { car: cars[1], ds: 300, lat: -45, speed: 128 }, // KAI P1
+        { car: cars[0], ds: 180, lat: 45, speed: 126 }, // VEX P2
+        { car: cars[3], ds: 60, lat: -15, speed: 124 }, // ORO P3
+        { car: player, ds: -60, lat: 15, speed: 122 }, // YOU P4
+        { car: cars[2], ds: -180, lat: -45, speed: 120 }, // MIRA P5
+        { car: cars[4], ds: -300, lat: 45, speed: 118 }, // JUNO P6
+      ];
+      for (const sp of spots) {
+        sp.car.lateral = sp.lat;
+        placeCarAt(sp.car, 500 + sp.ds, 2, sp.speed);
+      }
       player.tyres.wear = 0.42;
       player.fuel.litres = 24;
       player.nitro.charges = 2;
       raceMessage(race, '🌧 RAIN — grip 68%, brake earlier', 'weather');
       raceMessage(race, 'VEX pits next lap — you can undercut', 'pit');
+      // Rivals already pitted / on plan (race shot only).
+      cars.forEach((c) => {
+        if (!c.isPlayer) c.pitted = c.pitLap > 0;
+      });
     } else {
-      placeCarAt(player, L - 300, 3, 96);
-      placeCarAt(cars[0], L - 180, 3, 98);
-      placeCarAt(cars[1], L - 520, 3, 94);
-      placeCarAt(cars[2], L - 700, 3, 90);
-      placeCarAt(cars[3], L - 950, 3, 88);
-      placeCarAt(cars[4], L - 1200, 3, 86);
-      player.tyres.wear = 0.78;
-      player.fuel.litres = 8;
-      player.nitro.charges = 1;
-      raceMessage(race, 'LAST LAP — use your last nitro!', 'pit');
-      raceMessage(race, 'Tyres at 22% — hold it together', 'info');
+      // Finish shot: run a REAL full race, fast-forwarded at 60 Hz
+      // steps inside the boot, so the braking tally, finish times and
+      // gaps are genuinely earned. The player pits on lap 2 (a 42L tank
+      // cannot cover 3 flat-out laps) — the stop is part of the race.
+      // Clock and lap times start at zero here: nothing staged.
+      race.time = 0;
+      race.currentLap = 1;
+      race.lapStartTime = 0;
+      race.rainStartTime = null;
+      race.bestLap = null;
+      race.lastLap = null;
+      race.autoPit = true;
+      race.phase = 'racing';
+      let guard = 0;
+      while (race.phase !== 'finished' && guard++ < 40000) stepRace(1 / 60);
+      race.stagedFinish = race.phase !== 'finished';
+      // No staged messages here: the pit-wall panel shows what the real
+      // race actually radioed (laps, pit stop, finish).
     }
-    // Rivals already pitted / on plan.
-    cars.forEach((c) => {
-      if (!c.isPlayer) c.pitted = c.pitLap > 0;
-    });
   }
 }
 
@@ -179,6 +251,12 @@ window.addEventListener('keydown', (e) => {
     if (fireNitro(player.nitro, player.phys.speed)) beep(synth, 1320, 0.08);
   }
   if ((e.key === 'p' || e.key === 'P') && race.phase === 'racing') tryPitIn();
+  // C cycles the camera: overview → chase → cockpit. Works during the
+  // race and the countdown; the garage and the results screen are
+  // full-screen and do not need a camera.
+  if ((e.key === 'c' || e.key === 'C') && (race.phase === 'racing' || race.phase === 'countdown')) {
+    camMode = CAM_ORDER[(CAM_ORDER.indexOf(camMode) + 1) % CAM_ORDER.length];
+  }
   if (e.key === 'Enter' && race.phase === 'garage') resetRace();
   if ((e.key === 'r' || e.key === 'R') && (race.phase === 'finished' || race.phase === 'racing')) resetRace();
   if ((e.key === 'g' || e.key === 'G') && race.phase !== 'garage') race.phase = 'garage';
@@ -210,7 +288,7 @@ function tryPitIn() {
   const s = player.s;
   if (s > PIT.entryS - 220 && s < PIT.entryS + 40) {
     player.pitState = 'entering';
-    raceMessage(race, 'PIT IN — 6.5s: fresh tyres + fuel', 'pit');
+    raceMessage(race, 'PIT IN — fresh tyres + fuel', 'pit');
   } else {
     raceMessage(race, 'Pit entry is on the start straight', 'pit');
   }
@@ -228,10 +306,11 @@ function steerToward(car, tx, ty, throttle) {
 function playerInput() {
   // Shot modes drive the player with the same AI as the rivals.
   if (SHOT === 'race' || SHOT === 'finish') {
-    const fake = { ...player, skill: 0.99, aggression: 0.85, pitLap: 0 };
+    const fake = { ...player, skill: 1.0, aggression: 0.85, pitLap: 0 };
     return driveRival(fake, player.phys, {
       centreline, grip: currentGrip(player), tyreGrip: tyreGrip(player.tyres),
-      totalLaps: TOTAL_LAPS, trackLength: centreline.length,
+      totalLaps: TOTAL_LAPS, trackLength: centreline.length, brakeZones,
+      topSpeed: 132 + setupSummary(setup).aero.topSpeed * 0.55,
     }, 1 / 60);
   }
   const up = keys['w'] || keys['arrowup'];
@@ -259,11 +338,21 @@ function pitDrive(car, dt) {
     const target = pointAt(centreline, s + 70);
     const px = target.x + target.nx * PIT.offset;
     const py = target.y + target.ny * PIT.offset;
-    const input = steerToward(car, px, py, car.phys.speed > PIT.speedLimit ? 0 : 0.45);
-    if (car.phys.speed > PIT.speedLimit) input.brake = 1;
-    if (s >= PIT.boxS - 24 && s < PIT.boxS + 24 && car.phys.speed < 14) {
+    const distToBox = (PIT.boxS - s + centreline.length) % centreline.length;
+    // Creep into the box: hold ~16 units/s over the last 70 units, so
+    // the car is slow enough to stop inside the box window. (Before this
+    // fix the car sailed past the box at ~40 and never pitted at all.)
+    let input;
+    if (distToBox < 50) {
+      input = steerToward(car, px, py, car.phys.speed < 16 ? 0.35 : 0);
+      input.brake = car.phys.speed > 17 ? 1 : 0;
+    } else {
+      input = steerToward(car, px, py, car.phys.speed > PIT.speedLimit ? 0 : 0.45);
+      if (car.phys.speed > PIT.speedLimit) input.brake = 1;
+    }
+    if (s >= PIT.boxS - 30 && s < PIT.boxS + 30 && car.phys.speed < 18) {
       car.pitState = 'in-pit';
-      car.pitTimer = 6.5;
+      car.pitTimer = 1.5; // quick service: a stop costs the entry + exit, not the service
     }
     return input;
   }
@@ -286,6 +375,21 @@ function pitDrive(car, dt) {
 
 function stepRace(dt) {
   race.time += dt;
+  // Prune stale corner-rating floaters.
+  if (race.floaters) race.floaters = race.floaters.filter((f) => race.time - f.born < 2.5);
+  // Slipstream: a car tucked within 150 units behind another car, on a
+  // similar line, drafts it — +8 top speed and a stronger pull.
+  for (const car of cars) {
+    car.drafting = false;
+    for (const other of cars) {
+      if (other === car) continue;
+      const ahead = carProgress(other) - carProgress(car);
+      if (ahead > 0 && ahead <= 150 && Math.abs((other.lateral || 0) - (car.lateral || 0)) < 60) {
+        car.drafting = true;
+        break;
+      }
+    }
+  }
   const weather = weatherAt(race.currentLap, race.time, race.rainStartTime ?? Infinity);
   const aero = setupSummary(setup).aero;
 
@@ -303,21 +407,66 @@ function stepRace(dt) {
     const delta = car.s - car.prevS;
     if (delta < -centreline.length / 2) {
       const t = crossLine(race, car, race.time);
-      if (car.isPlayer) raceMessage(race, `LAP ${car.lap - 1} — ${formatLapTime(t)}`, 'info');
+      if (car.isPlayer && t !== null) raceMessage(race, `LAP ${car.lap - 1} — ${formatLapTime(t)}`, 'info');
     } else if (delta > centreline.length / 2 && car.lap > 1) {
       car.lap -= 1;
     }
     car.progress = (car.lap - 1) * centreline.length + car.s;
 
+    // Corner-entry braking rating (player only, once per corner per lap):
+    // the moment the car reaches a corner's entry, its speed is the entry
+    // speed — brake early and it is PERFECT, come in too hot and it is LATE.
+    // Lap 1 is the grid stub (the car launches from the grid 350 units
+    // before the line, straight through the last corners at launch speed),
+    // so it is not rated: those entries are not real corners.
+    if (car.isPlayer && car.lap >= 2) {
+      for (let zi = 0; zi < brakeZones.length; zi++) {
+        const z = brakeZones[zi];
+        const key = `${car.lap}:${zi}`;
+        if (race.ratedCorners.has(key)) continue;
+        const dPrev = (z.cornerS - car.prevS + centreline.length) % centreline.length;
+        const dNow = (car.s - car.prevS + centreline.length) % centreline.length;
+        if (dPrev < dNow && dPrev < centreline.length / 2) {
+          race.ratedCorners.add(key);
+          const entryKmh = Math.round(speedKmh(phys.speed));
+          const rating = rateCorner(entryKmh, z.entrySpeed);
+          recordCorner(race.cornerTally, rating);
+          const name = SECTOR_NAMES[Math.min(4, Math.floor((z.cornerS / centreline.length) * 5))];
+          race.lastCorner = { name, rating, speed: entryKmh, target: z.entrySpeed };
+          race.cornerToastAt = race.time;
+          // Floating rating at the car, so the verdict is visible on the
+          // track the moment it happens, not only in the HUD toast.
+          race.floaters.push({
+            x: player.phys.x, y: player.phys.y - 100,
+            text: `${rating} — ${name} · in ${entryKmh} km/h (target ${z.entrySpeed})`,
+            rating, born: race.time,
+          });
+          if (race.floaters.length > 12) race.floaters.shift();
+        }
+      }
+    }
+
     // Input.
     let input;
     if (car.isPlayer) {
+      // Shot-mode auto pit: in the fast-forwarded finish race the player
+      // pits on lap 2 — a 42L tank cannot cover 3 flat-out laps.
+      if (race.autoPit && car.lap === 2 && !car.pitted && car.pitState === 'none'
+        && car.s > PIT.entryS - 220 && car.s < PIT.entryS + 40) {
+        car.pitState = 'entering';
+      }
       if (car.pitState !== 'none') input = pitDrive(car, dt);
       else input = playerInput();
+      // The HUD's throttle/brake bars read these — in shot mode the AI
+      // drives, so copy its inputs here instead of leaving them at zero.
+      // The cockpit wheel turns with the steering input too.
+      car.throttle = input.throttle || 0;
+      car.brake = input.brake || 0;
+      car.steer = input.steer || 0;
     } else {
       const rivalEnv = {
-        centreline, grip: currentGrip(car), tyreGrip: tyreGrip(car.tyres),
-        totalLaps: TOTAL_LAPS, trackLength: centreline.length,
+        centreline, grip: currentGrip(car) * (car.pace ? car.pace.grip : 1), tyreGrip: tyreGrip(car.tyres),
+        totalLaps: TOTAL_LAPS, trackLength: centreline.length, brakeZones, topSpeed: car.pace ? car.pace.top : 132,
       };
       input = driveRival(car, phys, rivalEnv, dt);
       if (car.pitState === 'exiting' && !car.pitServiced) {
@@ -337,23 +486,58 @@ function stepRace(dt) {
     // Nitro.
     const boost = car.isPlayer ? nitroStep(car.nitro, dt) : (input.nitroBoost ? nitroStep(car.nitro, dt) : 0);
     car.nitroActive = boost === 1;
+    // Each car plays differently: its own top speed, corner grip, engine
+    // and tyre-wear rate — not just a different colour.
+    const pace = car.pace || { top: 132, grip: 1, accel: 1, wear: 1 };
     const env = {
-      grip: currentGrip(car),
+      grip: currentGrip(car) * pace.grip,
       weightKg: 720 + fuelWeightKg(car.fuel),
       tyreGrip: tyreGrip(car.tyres),
-      speedCap: 132 + aero.topSpeed * 0.55,
+      speedCap: (car.isPlayer ? 132 + aero.topSpeed * 0.55 : pace.top) + (car.drafting ? 8 : 0),
+      accel: pace.accel,
+      draft: !!car.drafting,
     };
     stepCar(phys, { ...input, nitroBoost: boost }, env, dt);
     car.speed = phys.speed;
 
     // Wear + fuel.
-    wearStep(car.tyres, { sliding: !!phys.sliding, brake: input.brake, throttle: input.throttle, offTrack: phys.offTrack, dt });
+    wearStep(car.tyres, { sliding: !!phys.sliding, brake: input.brake, throttle: input.throttle, offTrack: phys.offTrack, dt, wearMul: pace.wear, slide: phys.slide });
     fuelStep(car.fuel, { throttle: input.throttle, dt });
     if (car.isPlayer && phys.sliding) {
-      particles.push(
-        { x: phys.x - Math.cos(phys.heading) * 18, y: phys.y - Math.sin(phys.heading) * 18, life: 1.6, maxLife: 1.6, size: 5 },
-      );
+      // Drift: thick white smoke plus two black tyre marks laid at the
+      // rear wheels, so a drift reads without sound.
+      const hx = Math.cos(phys.heading);
+      const hy = Math.sin(phys.heading);
+      const px = -hy;
+      const py = hx;
+      for (const side of [-1, 1]) {
+        particles.push(
+          { x: phys.x - hx * 26 + px * side * 14, y: phys.y - hy * 26 + py * side * 14, life: 1.2, maxLife: 1.2, size: 12, kind: 'smoke' },
+        );
+        particles.push(
+          { x: phys.x - hx * 24 + px * side * 14, y: phys.y - hy * 24 + py * side * 14, life: 5, maxLife: 5, size: 6 },
+        );
+      }
       if (particles.length > 320) particles.splice(0, particles.length - 320);
+    }
+    // Hard braking: blue-grey smoke off the front wheels.
+    if (car.isPlayer && input.brake > 0.7 && Math.abs(phys.speed) > 40) {
+      const hx = Math.cos(phys.heading);
+      const hy = Math.sin(phys.heading);
+      const px = -hy;
+      const py = hx;
+      for (const side of [-1, 1]) {
+        particles.push(
+          { x: phys.x + hx * 24 + px * side * 14, y: phys.y + hy * 24 + py * side * 14, life: 0.7, maxLife: 0.7, size: 8, kind: 'brake' },
+        );
+      }
+      if (particles.length > 320) particles.splice(0, particles.length - 320);
+    }
+    // Off-track scrape: sparks where the car drags.
+    if (car.isPlayer && phys.offTrack && Math.random() < 0.5) {
+      particles.push(
+        { x: phys.x + (Math.random() - 0.5) * 30, y: phys.y + (Math.random() - 0.5) * 30, life: 0.5, maxLife: 0.5, size: 4, kind: 'spark' },
+      );
     }
 
     // Finish.
@@ -388,7 +572,12 @@ function stepRace(dt) {
     raceMessage(race, '⚠ TYRES DEAD — pit for fresh rubber', 'pit');
   }
 
-  if (race.playerFinished && race.phase === 'racing' && race.time - finishShownAt > 1.4) {
+  // The results screen appears only once every car has a real finish
+  // time — never while the last cars are still on track with a gap
+  // label in place of a time. (Before this, the screen appeared 1.4s
+  // after the player finished, so P6 showed a "+0.7s" gap as its TIME
+  // and the field-spread line had nothing to compute from.)
+  if (race.playerFinished && race.phase === 'racing' && race.time - finishShownAt > 1.4 && cars.every((c) => c.finished)) {
     race.phase = 'finished';
   }
   updateAudio(synth, { speed: player.phys.speed, sliding: !!player.phys.sliding, racing: race.phase === 'racing' });
@@ -408,34 +597,187 @@ function nextBrakeZone() {
   }
   if (!best || bestDist > 720) return null;
   const sector = ['Sunrise Straight', 'Kink', 'Hairpin', 'Esses', 'Downhill'][Math.min(4, Math.floor((best.cornerS / L) * 5))];
-  return { dist: Math.round(bestDist), entrySpeed: best.entrySpeed, name: sector };
+  // World units are ~0.55 m, so convert the distance to real metres.
+  return { dist: Math.round(bestDist * 0.55), entrySpeed: best.entrySpeed, name: sector };
+}
+
+/** Full-track overview camera (ROUND 3): the whole Meridian Ring on one
+ *  screen, all six cars visible — no follow-cam, no shake. Fits the
+ *  track (centreline + runoff + brake boards) and the west grandstand
+ *  into the safe area: full width, and below the top HUD panels and
+ *  the transient line (y0 = 150), down to the bottom edge. Computed
+ *  once from the real layout, so it stays right if the track moves. */
+function frameOverview() {
+  const env = buildEnvironment(centreline, brakeZones);
+  const gs = env.grandstand;
+  const cos = Math.cos(gs.rot);
+  const sin = Math.sin(gs.rot);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const expand = TRACK_WIDTH / 2 + 90; // runoff ring + brake boards
+  for (const p of centreline.samples) {
+    minX = Math.min(minX, p.x - expand);
+    maxX = Math.max(maxX, p.x + expand);
+    minY = Math.min(minY, p.y - expand);
+    maxY = Math.max(maxY, p.y + expand);
+  }
+  // Grandstand corners (rotated rect) + floodlight masts above its roof.
+  for (const [dx, dy] of [[-gs.w / 2, -gs.h / 2], [gs.w / 2, -gs.h / 2], [gs.w / 2, gs.h / 2], [-gs.w / 2, gs.h / 2]]) {
+    const x = gs.x + dx * cos - dy * sin;
+    const y = gs.y + dx * sin + dy * cos;
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+  }
+  minY = Math.min(minY, gs.y - gs.h / 2 - 40);
+  const safe = { x0: 16, x1: W - 16, y0: 150, y1: 700 };
+  // y1 = 700, not the bottom edge: the diagnosis strip (top 712) and the
+  // mini-map (top 656) sit at the bottom, and a corner note at the
+  // bottom of the track — C4 — was half-buried under the strip.
+  const s = Math.min((safe.x1 - safe.x0) / (maxX - minX), (safe.y1 - safe.y0) / (maxY - minY));
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  // The bbox centre must land on the safe area's centre on screen.
+  return {
+    x: cx - ((safe.x0 + safe.x1) / 2 - W / 2) / s,
+    y: cy - ((safe.y0 + safe.y1) / 2 - H / 2) / s,
+    scale: s,
+  };
+}
+
+
+/** Number-tag keep-out rects for the chase and cockpit views, so a tag
+ *  never sits on a HUD panel. Overview uses the defaults in trackview. */
+function tagKeepOut() {
+  if (camMode === 'chase') {
+    return [
+      { x: W / 2 - 190, y: 12, w: 380, h: 64 }, // top-centre panel
+      { x: W / 2 - 260, y: 84, w: 520, h: 36 }, // transient line
+      { x: W - 262, y: 12, w: 250, h: 196 }, // positions tower
+      { x: 12, y: H - 132, w: 180, h: 120 }, // mini-map
+      { x: W - 262, y: H - 110, w: 250, h: 98 }, // big speed
+      { x: W / 2 - 280, y: H - 88, w: 560, h: 76 }, // diagnosis strip
+    ];
+  }
+  // Cockpit: the dashboard band is a keep-out too, and during the
+  // countdown the start lights are.
+  const out = [
+    { x: W / 2 - 190, y: 12, w: 380, h: 64 }, // top-centre panel
+    { x: W / 2 - 260, y: 84, w: 520, h: 36 }, // transient line
+    { x: W - 232, y: 12, w: 220, h: 196 }, // positions tower
+    { x: 12, y: 12, w: 170, h: 110 }, // mini-map
+    { x: W / 2 - 260, y: 346, w: 460, h: 130 }, // digital cluster (RPM + speed + gear)
+    { x: W / 2 - 300, y: 470, w: 600, h: 34 }, // diagnosis line
+    { x: 0, y: 512, w: W, h: 288 }, // dashboard band
+  ];
+  if (race.phase === 'countdown') out.push({ x: W / 2 - 140, y: 278, w: 280, h: 192 });
+  return out;
 }
 
 function render() {
   ctx.clearRect(0, 0, W, H);
   if (race.phase === 'garage') {
-    garageButtons = drawGarage(ctx, W, H, setup, hover);
+    garageButtons = drawGarage(ctx, W, H, setup, hover, {
+      centreline,
+      heroImg: assets && assets.cars ? assets.cars[0] : null,
+    });
     return;
   }
-  // Camera follows the player.
-  const targetScale = 0.62 - Math.min(0.07, Math.abs(player.phys.speed) * 0.00045);
-  scale += (targetScale - scale) * 0.08;
-  camX += (player.phys.x - camX) * 0.12;
-  camY += (player.phys.y - camY) * 0.12;
+  // ── Camera (ROUND 5): three views, one race ──────────────────────────
+  // overview: the whole Meridian Ring on one screen, all six cars
+  // visible. chase (P3): behind the player's car, road and rivals ahead,
+  // the player low-centre. cockpit (P1): from just ahead of the nose,
+  // the player car hidden — you are sitting in it.
+  let view;
+  if (camMode === 'overview') {
+    if (!overviewCam) overviewCam = frameOverview();
+    view = { camX: overviewCam.x, camY: overviewCam.y, scale: overviewCam.scale, width: W, height: H, rot: 0 };
+  } else if (camMode === 'chase') {
+    view = {
+      camX: player.phys.x,
+      camY: player.phys.y,
+      scale: 0.72,
+      width: W,
+      height: H,
+      rot: -Math.PI / 2 - player.phys.heading,
+      ox: W / 2,
+      oy: H * 0.62,
+    };
+  } else {
+    const fx = player.phys.x + Math.cos(player.phys.heading) * 230;
+    const fy = player.phys.y + Math.sin(player.phys.heading) * 230;
+    view = {
+      camX: fx,
+      camY: fy,
+      scale: 1.02,
+      width: W,
+      height: H,
+      rot: -Math.PI / 2 - player.phys.heading,
+      ox: W / 2,
+      oy: H * 0.30,
+    };
+  }
   const weather = weatherAt(race.currentLap, race.time, race.rainStartTime ?? Infinity);
-  drawWorld(ctx, { camX, camY, scale, width: W, height: H }, {
-    centreline, brakeZones, cars, weather, particles, race, time: race.time,
+  drawWorld(ctx, view, {
+    centreline,
+    brakeZones,
+    cars,
+    weather,
+    particles,
+    race,
+    time: race.time,
+    textures: assets,
+    keepOut: camMode === 'overview' ? undefined : tagKeepOut(),
+    hidePlayer: camMode === 'cockpit',
+    // Close cameras hide the pit-lane / S-F words: at the frame edge
+    // the gantry and the parked cars cut them in half.
+    hideLabels: camMode !== 'overview',
   });
-  drawSpeedLines(ctx, { width: W, height: H }, Math.abs(player.phys.speed));
+  // Speed lines radiate from the player car — in cockpit the player is
+  // off-screen, so they radiate from the road ahead instead.
+  const psp = screenPos(view, player.phys.x, player.phys.y);
+  drawSpeedLines(
+    ctx,
+    { width: W, height: H },
+    Math.abs(player.phys.speed),
+    camMode === 'cockpit' ? W / 2 : psp.x,
+    camMode === 'cockpit' ? 300 : psp.y,
+  );
+  // Cockpit overlay: the dashboard is drawn before the HUD so the HUD
+  // panels sit on top of the windscreen pillars.
+  if (camMode === 'cockpit' && race.phase !== 'finished') {
+    const kmh = speedKmh(player.phys.speed);
+    drawCockpit(ctx, W, H, {
+      speedKmh: kmh,
+      gear: gearFor(player.phys.speed),
+      rpm01: ((kmh % 45) / 45) * 0.85 + 0.15,
+      steer: player.steer || 0,
+      nitro: player.nitro.charges,
+      fuelL: player.fuel.litres,
+      tyrePct: tyreLife(player.tyres),
+    });
+  }
 
   if (race.phase === 'countdown') {
     const step = Math.max(0, Math.min(3, 3 - Math.floor(race.countdown)));
-    drawCountdown(ctx, W, H, race.countdown <= 0.4 ? 3 : step);
+    // In the grid shot the lights stay readable but the track shows
+    // through, so the start still feels like a start and the grid reads.
+    // In cockpit the lights sit higher, above the dashboard.
+    drawCountdown(
+      ctx,
+      W,
+      H,
+      race.countdown <= 0.4 ? 3 : step,
+      SHOT === 'grid' ? 1 : 0,
+      camMode === 'cockpit' ? { lightsY: 296, numY: 356 } : {},
+    );
+    if (SHOT === 'grid' && camMode === 'overview') drawGridLineup(ctx, W, H, cars);
   } else {
     const standings = race.positions.length ? race.positions : computePositions(cars);
     const pos = standings.findIndex((s) => s.car.isPlayer) + 1;
-    const ahead = standings[pos - 2];
-    const behind = standings[pos];
     const hud = {
       race,
       player,
@@ -445,21 +787,21 @@ function render() {
       brakeNext: race.phase === 'finished' ? null : nextBrakeZone(),
       miniMap: centreline,
       position: pos,
-      gapAhead: ahead ? gapTo(ahead.car, player).label : 'LEADER',
-      gapBehind: behind ? gapTo(player, behind.car).label : '—',
-      fuelHint: fuelAdvice(player.fuel, TOTAL_LAPS - player.lap + 1),
-      tyreHint: tyreAdvice(player.tyres),
-      nitroHint: nitroAdvice(player.nitro, player.lap, TOTAL_LAPS),
+      standings,
+      sectorName: SECTOR_NAMES[Math.min(4, Math.floor((player.s / centreline.length) * 5))],
+      lapTime: Math.max(0, race.time - race.lapStartTime),
+      cornerToast:
+        race.lastCorner && race.time - race.cornerToastAt < 3.5 ? race.lastCorner : null,
       pitPrompt:
         race.phase === 'finished'
           ? null
           : player.pitState !== 'none'
             ? `PITTING… ${player.pitState === 'in-pit' ? `service ${player.pitTimer.toFixed(1)}s` : 'to the box'}`
             : player.s > PIT.entryS - 220 && player.s < PIT.entryS + 40 && !player.pitted
-              ? 'PIT ENTRY AHEAD — press P: 6.5s for fresh tyres + full fuel'
+              ? 'PIT ENTRY AHEAD — press P: fresh tyres + full fuel'
               : null,
     };
-    drawHud(ctx, W, H, hud);
+    drawHud(ctx, W, H, hud, camMode);
   }
 
   if (race.phase === 'finished') {
@@ -484,6 +826,16 @@ function frame(now) {
       race.lapStartTime = 0;
       beep(synth, 880, 0.35);
       raceMessage(race, 'GO GO GO — lights out!', 'info');
+      // Launch wheelspin: every car leaves smoke at the lights.
+      for (const c of cars) {
+        for (let i = 0; i < 3; i++) {
+          particles.push({
+            x: c.phys.x - Math.cos(c.phys.heading) * 26 + (Math.random() - 0.5) * 16,
+            y: c.phys.y - Math.sin(c.phys.heading) * 26 + (Math.random() - 0.5) * 16,
+            life: 0.8, maxLife: 0.8, size: 10, kind: 'smoke',
+          });
+        }
+      }
     }
   } else if (race.phase === 'racing') {
     stepRace(dt);
@@ -492,26 +844,90 @@ function frame(now) {
   // Expose state for the screenshot / smoke scripts.
   window.__apex = {
     phase: race.phase,
+    cam: camMode,
     playerFinished: race.playerFinished,
     lap: player ? player.lap : 1,
     position: race.positions.length ? race.positions.findIndex((s) => s.car.isPlayer) + 1 : 0,
     speedKmh: player ? Math.round(speedKmh(player.phys.speed)) : 0,
     time: race.time,
+    fuel: player ? +player.fuel.litres.toFixed(1) : 0,
+    pitState: player ? player.pitState : '',
+    pitted: player ? !!player.pitted : false,
+    s: player ? Math.round(player.s) : 0,
+    tally: race.cornerTally ? { ...race.cornerTally } : null,
+    stagedFinish: !!race.stagedFinish,
+    lapTimes: race.lapTimes ? race.lapTimes.map((t) => +t.toFixed(1)) : [],
+    wear: player ? +player.tyres.wear.toFixed(2) : 0,
+    tyreGrip: player ? +tyreGrip(player.tyres).toFixed(2) : 0,
+    // Diagnostic: car positions, to check the on-screen order against
+    // the tower (a car ahead on the road must rank ahead in the tower).
+    cars: cars.map((c) => ({
+      name: c.name,
+      number: c.number,
+      x: Math.round(c.phys.x),
+      y: Math.round(c.phys.y),
+      s: Math.round(c.s),
+      heading: +c.phys.heading.toFixed(2),
+      progress: Math.round(c.progress || 0),
+    })),
+    // Diagnostic: full classification for balance measurement (finish
+    // times are real race results, not staged numbers).
+    results: (race.positions.length ? race.positions : computePositions(cars)).map((s) => ({
+      pos: s.pos,
+      name: s.car.name,
+      number: s.car.number,
+      finishTime: s.car.finishTime === null ? null : +s.car.finishTime.toFixed(3),
+      // Seconds behind the leader: a real finish gap when finished, the
+      // live leader-gap when the race froze before this car finished.
+      gapS: s.car.finishTime !== null && race.positions.length && race.positions[0].car.finishTime !== null
+        ? +(s.car.finishTime - race.positions[0].car.finishTime).toFixed(3)
+        : +gapToLeader(race.positions.length ? race.positions[0].car : s.car, s.car).gapSeconds.toFixed(3),
+      pitted: !!s.car.pitted,
+      compound: s.car.tyres.compound.name,
+      wear: +s.car.tyres.wear.toFixed(2),
+      fuel: +s.car.fuel.litres.toFixed(1),
+    })),
   };
   requestAnimationFrame(frame);
 }
 
 // ── Boot ─────────────────────────────────────────────────────────────────
-if (SHOT) {
-  // Screenshot mode: the canvas fills the whole 1280x800 frame, no DOM help line.
-  const help = document.querySelector('.help');
-  if (help) help.style.display = 'none';
-  canvas.style.width = '1280px';
-  canvas.style.height = '800px';
-  startShotMode();
-  // Shot modes skip the garage; the loop still renders + drives.
-  if (SHOT === 'garage') race.phase = 'garage';
-} else {
-  race.phase = 'garage';
+// Diagnostic stepper for the balance harness: if the race phase ever
+// flips to 'finished' while a car is still on track, this lets the
+// harness keep stepping until every car has a real finish time, so the
+// P1→P6 spread is measured from true finish times, not gap labels.
+// (The results screen itself now waits for all six to finish, so in
+// normal runs this is a no-op safety net.)
+window.__apexStep = (dt) => {
+  if (race.phase !== 'finished') return false;
+  stepRace(dt);
+  return cars.every((c) => c.finished);
+};
+// The first frame waits for the photo textures, so no screenshot ever
+// catches a half-loaded world. If an asset fails, the game still boots
+// with the flat fallbacks (assets = null) — a missing texture must never
+// stop the race.
+function boot() {
+  if (SHOT) {
+    // Screenshot mode: the canvas fills the whole 1280x800 frame, no DOM help line.
+    const help = document.querySelector('.help');
+    if (help) help.style.display = 'none';
+    canvas.style.width = '1280px';
+    canvas.style.height = '800px';
+    startShotMode();
+    // Shot modes skip the garage; the loop still renders + drives.
+    if (SHOT === 'garage') race.phase = 'garage';
+  } else {
+    race.phase = 'garage';
+  }
+  requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
+loadAssets()
+  .then((a) => {
+    assets = a;
+    boot();
+  })
+  .catch(() => {
+    assets = null;
+    boot();
+  });

@@ -5,7 +5,11 @@
 export const FUEL = {
   CAPACITY_L: 60,
   KG_PER_LITRE: 0.75,
-  BURN_FULL_THROTTLE: 0.34, // litres per second at full throttle
+  // 0.22 L/s flat out ≈ 19 L a lap: a 58L tank just covers 3 laps, a 42L
+  // tank must stop once, a 30L tank must stop — the strategy triangle
+  // the garage promises. (0.34 made even a full tank unable to finish,
+  // so the no-stop gamble could never pay off.)
+  BURN_FULL_THROTTLE: 0.22, // litres per second at full throttle
   BURN_COAST: 0.05,
   BURN_PER_LAP_FLAT_OUT: 19, // litres a flat-out lap costs
 };

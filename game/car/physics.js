@@ -12,7 +12,8 @@ export const CAR = {
   ROLLING: 6,
   MAX_STEER: 0.52, // radians of wheel angle at standstill
   STEER_FALLOFF: 0.011, // steering authority lost per unit of speed
-  GRIP_LATERAL: 2.6, // lateral grip: how hard the car can turn before sliding
+  WHEELBASE: 30, // world units between the axles (~ the car is 46 long)
+  GRIP_LATERAL: 26, // lateral accel the tyres can hold, world units / s^2
   SLIDE_FRICTION: 0.35, // extra drag while sliding
 };
 
@@ -41,9 +42,13 @@ export function stepCar(car, input, env, dt) {
   const { grip, weightKg, tyreGrip } = env;
   const massFactor = CAR.MASS_BASE_KG / weightKg;
   const nitro = input.nitroBoost ? 1.38 : 1;
+  // Draft (slipstream) and the car's own engine: a car tucked behind
+  // another goes faster on the straight, a stronger engine pulls harder.
+  const draft = env.draft ? 1.07 : 1;
+  const accel = env.accel ?? 1;
 
   // Longitudinal: engine vs brakes vs drag.
-  const engine = input.throttle * CAR.ENGINE_ACCEL * massFactor * grip * nitro;
+  const engine = input.throttle * CAR.ENGINE_ACCEL * massFactor * grip * nitro * draft * accel;
   const braking = input.brake * CAR.BRAKE_DECEL * grip * tyreGrip;
   const drag = CAR.DRAG * car.speed * Math.abs(car.speed) + CAR.ROLLING * Math.sign(car.speed);
   car.speed += (engine - braking - drag) * dt;
@@ -52,14 +57,16 @@ export function stepCar(car, input, env, dt) {
   }
   if (car.speed < 0 && input.throttle > 0) car.speed = 0;
   const speedCap = env.speedCap ?? 132;
-  car.speed = Math.max(-14, Math.min(speedCap * nitro, car.speed));
+  car.speed = Math.max(-14, Math.min(speedCap * nitro * (env.draft ? 1.06 : 1), car.speed));
 
   // Steering: less authority the faster you go; grip caps the turn rate.
+  // Bicycle model: turn rate = speed * tan(steer) / wheelbase, capped by
+  // the lateral grip the tyres can hold (lateral accel / speed).
   const steerAuthority = CAR.MAX_STEER / (1 + car.speed * CAR.STEER_FALLOFF);
   const targetSteer = input.steer * steerAuthority;
   car.steer += (targetSteer - car.steer) * Math.min(1, dt * 9);
   const lateralLimit = CAR.GRIP_LATERAL * grip * tyreGrip;
-  const wantTurn = (car.steer * car.speed) / 1.9;
+  const wantTurn = (car.steer * car.speed) / CAR.WHEELBASE;
   const maxTurn = lateralLimit / Math.max(24, Math.abs(car.speed));
   const turnRate = Math.max(-maxTurn, Math.min(maxTurn, wantTurn));
   car.heading += turnRate * dt;

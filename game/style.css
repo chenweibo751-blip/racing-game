@@ -1,7 +1,7 @@
 html, body {
   margin: 0;
   padding: 0;
-  background: #0d1117;
+  background: #0b0d10;
   overflow: hidden;
 }
 body {
@@ -10,18 +10,18 @@ body {
   align-items: center;
   justify-content: center;
   height: 100vh;
-  font-family: monospace;
+  font-family: Arial, sans-serif;
 }
 #game {
   width: min(1280px, 100vw);
   height: min(800px, calc(100vh - 28px));
   display: block;
-  background: #2c6b34;
+  background: #1a1c20;
   cursor: pointer;
 }
 .help {
   margin: 4px 0 0;
-  color: #57606f;
+  color: #7d8a96;
   font-size: 12px;
   letter-spacing: 0.5px;
 }

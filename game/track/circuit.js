@@ -1,5 +1,7 @@
 // track/circuit.js — the circuit itself: a closed Catmull-Rom loop, its samples,
 // curvature, brake zones and the pit lane. Pure geometry, no DOM, no rendering.
+import { speedKmh } from '../car/physics.js';
+
 export const TRACK_WIDTH = 150;
 export const WORLD_W = 3200;
 export const WORLD_H = 2300;
@@ -124,7 +126,12 @@ export function buildBrakeZones(centreline) {
     // Braking distance grows with corner sharpness: 260..620 world units.
     const brakeDist = 260 + (peak / 0.004) * 360;
     const markerS = (entry.s - brakeDist + length) % length;
-    const entrySpeed = Math.round(Math.max(34, 118 - peak * 9000));
+    // Recommended entry speed, in km/h like the HUD and the rating use.
+    // It must be the SAME number the drivers aim for (driveRival's corner
+    // caps), or the rating is a lie: the old linear formula disagreed
+    // with the AI and every corner rated EARLY or LATE, never PERFECT.
+    const targetU = Math.min(Math.max(52, 132 - peak * 22000), Math.max(34, 96 - peak * 4500));
+    const entrySpeed = Math.round(speedKmh(targetU));
     zones.push({ s: markerS, cornerS: entry.s, entrySpeed, peak });
     i = j;
   }
@@ -198,6 +205,6 @@ export const PIT = {
   entryS: 40,
   exitS: 520,
   offset: 118,
-  speedLimit: 42,
+  speedLimit: 70, // pit-lane limit: the stop costs the slow entry + exit, not a crawl
   boxS: 280,
 };
